@@ -12,7 +12,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /build/server cmd/server/main.go
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /build/migrate database/cmd/main.go
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 WORKDIR /app
 
