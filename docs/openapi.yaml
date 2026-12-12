@@ -1,10 +1,11 @@
 openapi: 3.0.3
 info:
-  title: GoAuth — Production-Grade Monolithic Authentication API
+  title: GoAuth — Monolithic Authentication & RBAC Template API
   description: >
-    Production-ready authentication foundation for Go monolithic web APIs.
-    Features refresh-token rotation with reuse detection, session family tracking,
-    RBAC, rate-limiting, email verification, and security audit logging.
+    Authentication and RBAC foundation for Go monolithic web APIs.
+    Features rotating refresh-token sessions with family reuse detection,
+    RBAC (USER, ADMIN), sliding-window rate limiting, email verification,
+    and security audit logging.
   version: 1.0.0
 servers:
   - url: http://localhost:8080
@@ -14,7 +15,7 @@ paths:
   /health:
     get:
       summary: Liveness health probe
-      description: Returns 200 OK if the HTTP server is alive and responding.
+      tags: [Health]
       responses:
         '200':
           description: Server is healthy
@@ -33,7 +34,7 @@ paths:
   /ready:
     get:
       summary: Readiness probe
-      description: Checks database and redis connectivity. Returns 503 if any dependency is down.
+      tags: [Health]
       responses:
         '200':
           description: All dependencies ready
@@ -51,8 +52,8 @@ paths:
             schema:
               $ref: '#/components/schemas/SignupRequest'
       responses:
-        '200':
-          description: Signup successful, email verification sent
+        '201':
+          description: Signup successful, email verification OTP sent
           content:
             application/json:
               schema:
@@ -61,24 +62,8 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '409':
           description: User already exists
-
-  /api/v1/auth/register:
-    post:
-      summary: User registration (alias)
-      tags: [Authentication]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SignupRequest'
-      responses:
-        '200':
-          description: Signup successful
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MessageResponse'
+        '429':
+          description: Rate limit exceeded
 
   /api/v1/auth/verify-email:
     post:
@@ -92,12 +77,37 @@ paths:
               $ref: '#/components/schemas/VerifyEmailRequest'
       responses:
         '200':
+          description: Email verified
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
         '400':
           description: Invalid or expired OTP
+        '429':
+          description: Rate limit exceeded
+
+  /api/v1/auth/resend-verification:
+    post:
+      summary: Resend email verification OTP
+      tags: [Authentication]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResendVerificationRequest'
+      responses:
+        '200':
+          description: Verification OTP sent if account is unverified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          description: Rate limit exceeded
 
   /api/v1/auth/login:
     post:
@@ -116,6 +126,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthTokensResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '401':
           description: Invalid credentials
         '403':
@@ -127,9 +139,8 @@ paths:
     post:
       summary: Rotate and refresh session tokens
       description: >
-        Issues a new short-lived access token and a new rotated refresh token.
-        If an already-rotated or revoked refresh token is presented, reuse detection
-        immediately revokes the entire session family.
+        Issues a new short-lived access token and a rotated refresh token.
+        Reusing an already-rotated or revoked refresh token revokes the entire session family.
       tags: [Authentication]
       requestBody:
         required: true
@@ -144,25 +155,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthTokensResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '401':
           description: Invalid, expired, or reused refresh token
-
-  /api/v1/auth/refresh-session:
-    post:
-      summary: Rotate and refresh session tokens (alias)
-      tags: [Authentication]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RefreshSessionRequest'
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthTokensResponse'
+        '429':
+          description: Rate limit exceeded
 
   /api/v1/auth/logout:
     post:
@@ -170,12 +168,21 @@ paths:
       tags: [Authentication]
       security:
         - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogoutRequest'
       responses:
         '200':
+          description: Logout successful
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '401':
+          description: Unauthorized
 
   /api/v1/auth/logout-all:
     post:
@@ -185,10 +192,13 @@ paths:
         - BearerAuth: []
       responses:
         '200':
+          description: All sessions revoked
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '401':
+          description: Unauthorized
 
   /api/v1/auth/change-password:
     post:
@@ -204,25 +214,31 @@ paths:
               $ref: '#/components/schemas/ChangePasswordRequest'
       responses:
         '200':
+          description: Password changed and sessions revoked
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
         '400':
-          description: Current password incorrect or validation failed
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Unauthorized or current password incorrect
 
   /api/v1/auth/sessions:
     get:
-      summary: List all active sessions for user
+      summary: List active sessions for current user
       tags: [Session Management]
       security:
         - BearerAuth: []
       responses:
         '200':
+          description: Active sessions
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/SessionsResponse'
+        '401':
+          description: Unauthorized
 
   /api/v1/auth/sessions/{id}:
     delete:
@@ -239,10 +255,15 @@ paths:
             format: uuid
       responses:
         '200':
+          description: Session revoked
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '401':
+          description: Unauthorized
+        '404':
+          description: Session not found
 
   /api/v1/auth/forgot-password:
     post:
@@ -256,10 +277,15 @@ paths:
               $ref: '#/components/schemas/ForgotPasswordRequest'
       responses:
         '200':
+          description: OTP sent if account exists
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          description: Rate limit exceeded
 
   /api/v1/auth/forgot-password/verify-otp:
     post:
@@ -273,13 +299,15 @@ paths:
               $ref: '#/components/schemas/ForgotPasswordOTPVerifyRequest'
       responses:
         '200':
+          description: Temporary reset token issued
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  reset_token:
-                    type: string
+                $ref: '#/components/schemas/ForgotPasswordOTPVerifyResponse'
+        '400':
+          description: Invalid or expired OTP
+        '429':
+          description: Rate limit exceeded
 
   /api/v1/auth/password-reset:
     post:
@@ -293,10 +321,17 @@ paths:
               $ref: '#/components/schemas/PasswordResetRequest'
       responses:
         '200':
+          description: Password reset successful
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Invalid or expired temporary token
+        '429':
+          description: Rate limit exceeded
 
   /api/v1/users/me:
     get:
@@ -306,10 +341,13 @@ paths:
         - BearerAuth: []
       responses:
         '200':
+          description: User profile
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserProfileResponse'
+        '401':
+          description: Unauthorized
 
   /api/v1/admin/users:
     get:
@@ -323,6 +361,7 @@ paths:
           schema:
             type: integer
             default: 20
+            maximum: 100
         - name: offset
           in: query
           schema:
@@ -330,10 +369,13 @@ paths:
             default: 0
       responses:
         '200':
+          description: Paginated list of users
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UsersListResponse'
+        '401':
+          description: Unauthorized
         '403':
           description: Forbidden (Admin role required)
 
@@ -358,12 +400,87 @@ paths:
               $ref: '#/components/schemas/UpdateUserStatusRequest'
       responses:
         '200':
+          description: User status updated
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden (Admin role required or self-deactivation attempted)
+        '404':
+          description: User not found
+
+  /api/v1/demo/public:
+    get:
+      summary: Public demo endpoint (no auth required)
+      tags: [Demo RBAC]
+      responses:
+        '200':
+          description: Public response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+
+  /api/v1/demo/admin-only:
+    get:
+      summary: Admin-only demo endpoint
+      tags: [Demo RBAC]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Access granted for ADMIN
+        '401':
+          description: Unauthorized
         '403':
           description: Forbidden (Admin role required)
+
+  /api/v1/demo/owner-only/{id}:
+    get:
+      summary: Owner-only demo endpoint
+      tags: [Demo RBAC]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Access granted for resource owner
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden (Owner only)
+
+  /api/v1/demo/owner-or-admin/{id}:
+    get:
+      summary: Owner or Admin demo endpoint
+      tags: [Demo RBAC]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Access granted for resource owner or ADMIN
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden (Owner or Admin required)
 
 components:
   securitySchemes:
@@ -393,6 +510,12 @@ components:
             message:
               type: string
               example: validation failed
+            details:
+              type: object
+              additionalProperties:
+                type: string
+              example:
+                email: must be a valid email address
 
     MessageResponse:
       type: object
@@ -411,7 +534,30 @@ components:
         password:
           type: string
           format: password
+          minLength: 8
+          maxLength: 72
           example: StrongP@ss123!
+
+    VerifyEmailRequest:
+      type: object
+      required: [email, otp]
+      properties:
+        email:
+          type: string
+          format: email
+        otp:
+          type: string
+          minLength: 6
+          maxLength: 6
+          example: "123456"
+
+    ResendVerificationRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
 
     LoginRequest:
       type: object
@@ -424,16 +570,11 @@ components:
           type: string
           format: password
 
-    VerifyEmailRequest:
+    LogoutRequest:
       type: object
-      required: [email, otp]
       properties:
-        email:
+        refresh_token:
           type: string
-          format: email
-        otp:
-          type: string
-          example: "123456"
 
     RefreshSessionRequest:
       type: object
@@ -450,6 +591,8 @@ components:
           type: string
         new_password:
           type: string
+          minLength: 8
+          maxLength: 72
 
     ForgotPasswordRequest:
       type: object
@@ -468,14 +611,27 @@ components:
           format: email
         otp:
           type: string
+          minLength: 6
+          maxLength: 6
+
+    ForgotPasswordOTPVerifyResponse:
+      type: object
+      properties:
+        temp_token:
+          type: string
 
     PasswordResetRequest:
       type: object
-      required: [reset_token, new_password]
+      required: [email, new_password, temp_token]
       properties:
-        reset_token:
+        email:
           type: string
+          format: email
         new_password:
+          type: string
+          minLength: 8
+          maxLength: 72
+        temp_token:
           type: string
 
     UpdateUserStatusRequest:
@@ -524,7 +680,7 @@ components:
           type: string
         user_agent:
           type: string
-        is_current:
+        is_revoked:
           type: boolean
         created_at:
           type: string
@@ -551,3 +707,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UserProfileResponse'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer

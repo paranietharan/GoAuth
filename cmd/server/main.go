@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"log"
 	"log/slog"
 	"net/http"
 	"os"
@@ -11,76 +10,92 @@ import (
 	"syscall"
 	"time"
 
+	"GoAuth/internal/auth"
+	authhandler "GoAuth/internal/auth/handler"
+	authrepo "GoAuth/internal/auth/repository"
+	authservice "GoAuth/internal/auth/service"
 	"GoAuth/internal/config"
 	"GoAuth/internal/database"
-	"GoAuth/internal/handler"
+	"GoAuth/internal/demo"
+	"GoAuth/internal/health"
 	"GoAuth/internal/logger"
 	"GoAuth/internal/middleware"
 	"GoAuth/internal/notification/email"
-	"GoAuth/internal/repository"
 	"GoAuth/internal/router"
-	"GoAuth/internal/service"
 	"GoAuth/internal/worker"
 
 	_ "github.com/lib/pq"
 )
 
 func main() {
-	cfg, err := config.Load()
-	if err != nil {
-		log.Fatalf("Configuration error: %v", err)
-	}
-
 	appLogger := logger.New(os.Getenv("ENV") == "production")
 	slog.SetDefault(appLogger)
 
+	cfg, err := config.Load()
+	if err != nil {
+		appLogger.Error("configuration error", slog.Any("error", err))
+		os.Exit(1)
+	}
+
 	db, err := database.NewPostgresDB(cfg.DatabaseURL)
 	if err != nil {
-		appLogger.Error("Failed to connect to database", slog.Any("error", err))
+		appLogger.Error("failed to connect to database", slog.Any("error", err))
 		os.Exit(1)
 	}
 	defer db.Close()
 
 	redisClient := database.NewRedisClient(cfg.RedisAddr, cfg.RedisPass, cfg.RedisDB)
 	if err := redisClient.Ping(context.Background()).Err(); err != nil {
-		appLogger.Error("Failed to connect to redis", slog.Any("error", err))
+		appLogger.Error("failed to connect to redis", slog.Any("error", err))
 		os.Exit(1)
 	}
 	defer redisClient.Close()
 
 	var provider email.Provider
 	if cfg.IsLocalDevWithoutSMTP {
-		provider = &email.MockProvider{}
+		provider = &email.MockProvider{Logger: appLogger}
 	} else {
 		provider = email.NewSMTPProvider(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPFrom)
 	}
 
-	renderer, err := email.NewRenderer("internal/notification/email/templates")
+	renderer, err := email.NewRenderer()
 	if err != nil {
-		appLogger.Error("Failed to initialize email renderer", slog.Any("error", err))
+		appLogger.Error("failed to initialize email renderer", slog.Any("error", err))
 		os.Exit(1)
 	}
 
-	jobQueue := worker.NewJobQueue(100)
+	jobQueue := worker.NewJobQueue(100, appLogger)
 	emailSender := email.NewService(provider, renderer, jobQueue)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	var workerWg sync.WaitGroup
-	emailWorker := worker.NewEmailWorker(provider, jobQueue)
+	emailWorker := worker.NewEmailWorker(provider, jobQueue, appLogger)
 	emailWorker.Start(ctx, 5, &workerWg)
 
-	userRepo := repository.NewPostgresUserRepository(db)
-	sessionRepo := repository.NewPostgresSessionRepository(db)
-	otpRepo := repository.NewRedisOTPRepository(redisClient)
+	userRepo := authrepo.NewPostgresUserRepository(db)
+	sessionRepo := authrepo.NewPostgresSessionRepository(db)
+	otpRepo := authrepo.NewRedisOTPRepository(redisClient)
 
-	authService := service.NewAuthService(
+	worker.StartPeriodic(ctx, time.Hour, &workerWg, func(runCtx context.Context) {
+		cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
+		deleted, err := sessionRepo.DeleteExpiredOrRevoked(runCtx, cutoff)
+		if err != nil {
+			appLogger.Error("session cleanup failed", slog.Any("error", err))
+			return
+		}
+		if deleted > 0 {
+			appLogger.Info("pruned expired/revoked sessions", slog.Int64("count", deleted))
+		}
+	})
+
+	authSvc := authservice.NewAuthService(
 		userRepo,
 		sessionRepo,
 		otpRepo,
 		emailSender,
-		service.AuthConfig{
+		authservice.AuthConfig{
 			JWTSecret:            cfg.JWTSecret,
 			BcryptCost:           cfg.BcryptCost,
 			AccessTokenTTL:       time.Duration(cfg.AccessTokenTTLMinutes) * time.Minute,
@@ -92,19 +107,20 @@ func main() {
 		appLogger,
 	)
 
-	authMiddleware := middleware.NewAuthMiddleware(cfg.JWTSecret, sessionRepo, userRepo)
-	authHandler := handler.NewAuthHandler(authService)
-	healthHandler := handler.NewHealthHandler(db, redisClient)
+	authMw := middleware.NewAuthMiddleware(cfg.JWTSecret, sessionRepo, userRepo)
+	authH := authhandler.NewAuthHandler(authSvc)
+	healthH := health.NewHandler(db, redisClient)
 	rateLimiter := middleware.NewRateLimiter(redisClient)
 
 	engine := router.New(router.Config{
-		AuthHandler:    authHandler,
-		HealthHandler:  healthHandler,
-		AuthMiddleware: authMiddleware,
-		RateLimiter:    rateLimiter,
-		CORSConfig:     middleware.DefaultCORSConfig(cfg.CORSAllowedOrigins),
-		Logger:         appLogger,
+		HealthHandler: healthH,
+		CORSConfig:    middleware.DefaultCORSConfig(cfg.CORSAllowedOrigins),
+		Logger:        appLogger,
 	})
+
+	v1 := engine.Group("/api/v1")
+	auth.RegisterRoutes(v1, authH, authMw, rateLimiter)
+	demo.RegisterRoutes(v1, authMw)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
@@ -115,9 +131,9 @@ func main() {
 	}
 
 	go func() {
-		appLogger.Info("Starting GoAuth server", slog.String("port", cfg.Port))
+		appLogger.Info("starting GoAuth server", slog.String("port", cfg.Port))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			appLogger.Error("Server listen failed", slog.Any("error", err))
+			appLogger.Error("server listen failed", slog.Any("error", err))
 			os.Exit(1)
 		}
 	}()
@@ -126,16 +142,16 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	appLogger.Info("Shutting down server...")
+	appLogger.Info("shutting down server")
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		appLogger.Error("Server forced to shutdown", slog.Any("error", err))
+		appLogger.Error("server forced to shutdown", slog.Any("error", err))
 	}
 
 	cancel()
 	workerWg.Wait()
 
-	appLogger.Info("Server exited cleanly")
+	appLogger.Info("server exited cleanly")
 }

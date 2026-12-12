@@ -10,5 +10,11 @@ func Write(c *gin.Context, err *AppError) {
 	if err == nil {
 		err = ErrInternal
 	}
-	c.AbortWithStatusJSON(err.HTTPStatus, errorEnvelope{Error: &AppError{Code: err.Code, Message: err.Message}})
+	c.AbortWithStatusJSON(err.HTTPStatus, errorEnvelope{
+		Error: &AppError{
+			Code:    err.Code,
+			Message: err.Message,
+			Details: err.Details,
+		},
+	})
 }

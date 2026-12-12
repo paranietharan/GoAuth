@@ -20,8 +20,6 @@ RUN apk add --no-cache ca-certificates tzdata
 
 COPY --from=builder /build/server /app/server
 COPY --from=builder /build/migrate /app/migrate
-COPY --from=builder /build/internal/notification/email/templates /app/internal/notification/email/templates
-COPY --from=builder /build/database/migrations /app/database/migrations
 COPY --from=builder /build/entrypoint.sh /app/entrypoint.sh
 
 RUN chmod +x /app/entrypoint.sh

@@ -1,16 +1,18 @@
 package middleware
 
 import (
-	"net/http"
 	"strings"
+	"time"
 
+	"GoAuth/internal/auth/model"
+	"GoAuth/internal/auth/repository"
+	"GoAuth/internal/auth/service"
 	apperrors "GoAuth/internal/errors"
-	"GoAuth/internal/model"
-	"GoAuth/internal/repository"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 )
+
+const principalContextKey = "auth_principal"
 
 type AuthMiddleware struct {
 	jwtSecret   string
@@ -19,7 +21,24 @@ type AuthMiddleware struct {
 }
 
 func NewAuthMiddleware(jwtSecret string, sessionRepo repository.SessionRepository, userRepo repository.UserRepository) *AuthMiddleware {
-	return &AuthMiddleware{jwtSecret: jwtSecret, sessionRepo: sessionRepo, userRepo: userRepo}
+	return &AuthMiddleware{
+		jwtSecret:   jwtSecret,
+		sessionRepo: sessionRepo,
+		userRepo:    userRepo,
+	}
+}
+
+func SetPrincipal(c *gin.Context, p model.Principal) {
+	c.Set(principalContextKey, p)
+}
+
+func Principal(c *gin.Context) (model.Principal, bool) {
+	val, ok := c.Get(principalContextKey)
+	if !ok {
+		return model.Principal{}, false
+	}
+	p, ok := val.(model.Principal)
+	return p, ok
 }
 
 func (m *AuthMiddleware) RequireAuth() gin.HandlerFunc {
@@ -35,63 +54,45 @@ func (m *AuthMiddleware) RequireAuth() gin.HandlerFunc {
 			return
 		}
 
-		claims := &accessClaims{}
-		parsed, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
-			return []byte(m.jwtSecret), nil
-		}, jwt.WithValidMethods([]string{"HS256"}))
-		if err != nil || !parsed.Valid {
-			apperrors.Write(c, apperrors.ErrUnauthorized)
-			return
-		}
-		if strings.TrimSpace(claims.Subject) == "" || strings.TrimSpace(claims.SID) == "" {
+		claims, err := service.ParseAccessToken(m.jwtSecret, token)
+		if err != nil || strings.TrimSpace(claims.Subject) == "" || strings.TrimSpace(claims.SID) == "" {
 			apperrors.Write(c, apperrors.ErrUnauthorized)
 			return
 		}
 
-		session, err := m.sessionRepo.GetByAccessTokenHash(c.Request.Context(), hashToken(token))
+		session, err := m.sessionRepo.GetByAccessTokenHash(c.Request.Context(), service.HashToken(token))
 		if err != nil {
 			apperrors.Write(c, apperrors.ErrUnauthorized)
 			return
 		}
-		if session.IsRevoked || session.AccessExpired(nowUTC()) || session.ID.String() != claims.SID {
+		if session.IsRevoked || session.AccessExpired(time.Now().UTC()) || session.ID.String() != claims.SID {
 			apperrors.Write(c, apperrors.ErrUnauthorized)
 			return
 		}
 
+		role := model.Role(claims.Role)
+		email := claims.Email
 		if m.userRepo != nil {
 			user, err := m.userRepo.GetByID(c.Request.Context(), session.UserID)
 			if err != nil || !user.IsActive {
 				apperrors.Write(c, apperrors.ErrForbidden)
 				return
 			}
+			role = user.Role
+			email = user.Email
 		}
 
-		role := model.Role(claims.Role)
 		if !role.IsValid() {
 			apperrors.Write(c, apperrors.ErrUnauthorized)
 			return
 		}
 
-		c.Set("user_id", claims.Subject)
-		c.Set("user_email", claims.Email)
-		c.Set("role", string(role))
-		c.Set("session_id", claims.SID)
+		SetPrincipal(c, model.Principal{
+			UserID:    claims.Subject,
+			Email:     email,
+			Role:      role,
+			SessionID: claims.SID,
+		})
 		c.Next()
 	}
-}
-
-type accessClaims struct {
-	Role  string `json:"role"`
-	Email string `json:"email"`
-	SID   string `json:"sid"`
-	jwt.RegisteredClaims
-}
-
-func UnauthorizedJSON(c *gin.Context) {
-	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-		"error": gin.H{
-			"code":    apperrors.ErrUnauthorized.Code,
-			"message": apperrors.ErrUnauthorized.Message,
-		},
-	})
 }
