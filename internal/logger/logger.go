@@ -14,6 +14,8 @@ var sensitiveKeys = map[string]bool{
 	"token":            true,
 	"access_token":     true,
 	"refresh_token":    true,
+	"temp_token":       true,
+	"secret":           true,
 	"otp":              true,
 	"authorization":    true,
 	"jwt_secret":       true,
@@ -37,28 +39,34 @@ func (m *MaskingHandler) Handle(ctx context.Context, r slog.Record) error {
 	return m.Handler.Handle(ctx, newRecord)
 }
 
+func (m *MaskingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	masked := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		masked[i] = maskAttr(a)
+	}
+	return NewMaskingHandler(m.Handler.WithAttrs(masked))
+}
+
+func (m *MaskingHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return m
+	}
+	return NewMaskingHandler(m.Handler.WithGroup(name))
+}
+
 func maskAttr(a slog.Attr) slog.Attr {
-	keyLower := strings.ToLower(a.Key)
-	if sensitiveKeys[keyLower] {
+	if sensitiveKeys[strings.ToLower(a.Key)] {
 		return slog.String(a.Key, "[REDACTED]")
 	}
 	if a.Value.Kind() == slog.KindGroup {
 		attrs := a.Value.Group()
-		masked := make([]slog.Attr, len(attrs))
+		masked := make([]any, len(attrs))
 		for i, attr := range attrs {
 			masked[i] = maskAttr(attr)
 		}
-		return slog.Group(a.Key, anySlice(masked)...)
+		return slog.Group(a.Key, masked...)
 	}
 	return a
-}
-
-func anySlice(attrs []slog.Attr) []any {
-	anys := make([]any, len(attrs))
-	for i, a := range attrs {
-		anys[i] = a
-	}
-	return anys
 }
 
 func New(isProduction bool) *slog.Logger {
@@ -73,15 +81,13 @@ func New(isProduction bool) *slog.Logger {
 		baseHandler = slog.NewTextHandler(os.Stdout, opts)
 	}
 
-	maskingHandler := NewMaskingHandler(baseHandler)
-	return slog.New(maskingHandler)
+	return slog.New(NewMaskingHandler(baseHandler))
 }
 
-// Audit logs security audit events in a structured format
-func Audit(ctx context.Context, logger *slog.Logger, event string, args ...any) {
-	if logger == nil {
+func Audit(ctx context.Context, log *slog.Logger, event string, args ...any) {
+	if log == nil {
 		return
 	}
 	allArgs := append([]any{slog.Bool("audit_event", true), slog.String("event", event)}, args...)
-	logger.InfoContext(ctx, "SECURITY_AUDIT: "+event, allArgs...)
+	log.InfoContext(ctx, "SECURITY_AUDIT: "+event, allArgs...)
 }

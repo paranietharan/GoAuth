@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"flag"
-	"log"
+	"log/slog"
+	"os"
 
+	"GoAuth/database/migrations"
 	"GoAuth/database/runner"
 	"GoAuth/internal/config"
 	"GoAuth/internal/database"
+	"GoAuth/internal/logger"
 
 	_ "github.com/lib/pq"
 )
@@ -16,43 +20,53 @@ func main() {
 	seedCmd := flag.Bool("seed", false, "Run database seeds")
 	flag.Parse()
 
+	appLogger := logger.New(os.Getenv("ENV") == "production")
+	ctx := context.Background()
+
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("Configuration error: %v", err)
+		appLogger.Error("configuration error", slog.Any("error", err))
+		os.Exit(1)
 	}
 
 	db, err := database.NewPostgresDB(cfg.DatabaseURL)
 	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
+		appLogger.Error("failed to connect to database", slog.Any("error", err))
+		os.Exit(1)
 	}
 	defer db.Close()
 
 	if *migrateCmd != "" {
 		switch *migrateCmd {
 		case "up":
-			if err := runner.MigrateUp(db, "database/migrations"); err != nil {
-				log.Fatalf("Migration up failed: %v", err)
+			if err := runner.MigrateUp(ctx, db, migrations.FS, appLogger); err != nil {
+				appLogger.Error("migration up failed", slog.Any("error", err))
+				os.Exit(1)
 			}
 		case "down":
-			if err := runner.MigrateDown(db, "database/migrations"); err != nil {
-				log.Fatalf("Migration down failed: %v", err)
+			if err := runner.MigrateDown(ctx, db, migrations.FS, appLogger); err != nil {
+				appLogger.Error("migration down failed", slog.Any("error", err))
+				os.Exit(1)
 			}
 		case "drop":
-			if err := runner.DropAll(db); err != nil {
-				log.Fatalf("Drop all failed: %v", err)
+			if err := runner.DropAll(ctx, db, appLogger); err != nil {
+				appLogger.Error("drop all failed", slog.Any("error", err))
+				os.Exit(1)
 			}
 		default:
-			log.Fatalf("Unknown migration command: %s. Use 'up', 'down', or 'drop'.", *migrateCmd)
+			appLogger.Error("unknown migration command", slog.String("command", *migrateCmd))
+			os.Exit(1)
 		}
 	}
 
 	if *seedCmd {
-		if err := runner.RunSeeds(db, cfg); err != nil {
-			log.Fatalf("Seeding failed: %v", err)
+		if err := runner.RunSeeds(ctx, db, cfg, appLogger); err != nil {
+			appLogger.Error("seeding failed", slog.Any("error", err))
+			os.Exit(1)
 		}
 	}
 
 	if *migrateCmd == "" && !*seedCmd {
-		log.Println("No command provided. Use -migrate up|down|drop or -seed")
+		appLogger.Info("no command provided; use -migrate up|down|drop or -seed")
 	}
 }

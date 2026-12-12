@@ -10,32 +10,62 @@ import (
 	apperrors "GoAuth/internal/errors"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
+
+var slidingWindowScript = redis.NewScript(`
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local max_req = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call("ZREMRANGEBYSCORE", key, 0, now - window)
+local count = redis.call("ZCARD", key)
+
+if count < max_req then
+	redis.call("ZADD", key, now, member)
+	redis.call("PEXPIRE", key, window + 1000)
+	return {1, 0}
+end
+
+local oldest = redis.call("ZRANGE", key, 0, 0, "WITHSCORES")
+local retry_after = math.ceil(window / 1000)
+if #oldest >= 2 then
+	local diff = math.ceil((tonumber(oldest[2]) + window - now) / 1000)
+	if diff > 0 then
+		retry_after = diff
+	else
+		retry_after = 1
+	end
+end
+return {0, retry_after}
+`)
 
 type RateLimiter struct {
 	redisClient *redis.Client
 	mu          sync.Mutex
 	memoryStore map[string][]time.Time
+	lastSweep   time.Time
 }
 
 func NewRateLimiter(redisClient *redis.Client) *RateLimiter {
 	return &RateLimiter{
 		redisClient: redisClient,
 		memoryStore: make(map[string][]time.Time),
+		lastSweep:   time.Now(),
 	}
 }
 
 func (rl *RateLimiter) Limit(keyPrefix string, maxRequests int, window time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		clientIP := c.ClientIP()
-		key := fmt.Sprintf("ratelimit:%s:%s", keyPrefix, clientIP)
+		key := fmt.Sprintf("ratelimit:%s:%s", keyPrefix, c.ClientIP())
 
 		allowed, retryAfter := rl.allow(c.Request.Context(), key, maxRequests, window)
 		if !allowed {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 			apperrors.Write(c, apperrors.ErrRateLimitExceeded)
-			c.Abort()
 			return
 		}
 
@@ -50,44 +80,21 @@ func (rl *RateLimiter) allow(ctx context.Context, key string, maxRequests int, w
 			return allowed, retryAfter
 		}
 	}
-
 	return rl.allowMemory(key, maxRequests, window)
 }
 
 func (rl *RateLimiter) allowRedis(ctx context.Context, key string, maxRequests int, window time.Duration) (bool, int, error) {
 	now := time.Now().UnixMilli()
-	windowMs := window.Milliseconds()
-	clearBefore := now - windowMs
+	member := fmt.Sprintf("%d:%s", now, uuid.NewString())
 
-	pipe := rl.redisClient.TxPipeline()
-	pipe.ZRemRangeByScore(ctx, key, "0", strconv.FormatInt(clearBefore, 10))
-	cardCmd := pipe.ZCard(ctx, key)
-	oldestCmd := pipe.ZRangeWithScores(ctx, key, 0, 0)
-	_, err := pipe.Exec(ctx)
+	res, err := slidingWindowScript.Run(ctx, rl.redisClient, []string{key}, now, window.Milliseconds(), maxRequests, member).Int64Slice()
 	if err != nil {
 		return false, 0, err
 	}
-
-	current := int(cardCmd.Val())
-	if current < maxRequests {
-		pipe2 := rl.redisClient.TxPipeline()
-		pipe2.ZAdd(ctx, key, redis.Z{Score: float64(now), Member: now})
-		pipe2.Expire(ctx, key, window+time.Second)
-		_, _ = pipe2.Exec(ctx)
-		return true, 0, nil
+	if len(res) < 2 {
+		return false, 0, fmt.Errorf("unexpected rate limiter result")
 	}
-
-	retryAfter := int(window.Seconds())
-	if len(oldestCmd.Val()) > 0 {
-		oldestTime := int64(oldestCmd.Val()[0].Score)
-		diff := (oldestTime + windowMs - now) / 1000
-		if diff > 0 {
-			retryAfter = int(diff)
-		} else {
-			retryAfter = 1
-		}
-	}
-	return false, retryAfter, nil
+	return res[0] == 1, int(res[1]), nil
 }
 
 func (rl *RateLimiter) allowMemory(key string, maxRequests int, window time.Duration) (bool, int) {
@@ -97,14 +104,12 @@ func (rl *RateLimiter) allowMemory(key string, maxRequests int, window time.Dura
 	now := time.Now()
 	cutoff := now.Add(-window)
 
-	timestamps := rl.memoryStore[key]
-	var valid []time.Time
-	for _, t := range timestamps {
-		if t.After(cutoff) {
-			valid = append(valid, t)
-		}
+	if now.Sub(rl.lastSweep) > window || len(rl.memoryStore) > 1000 {
+		rl.sweepLocked(cutoff)
+		rl.lastSweep = now
 	}
 
+	valid := filterAfter(rl.memoryStore[key], cutoff)
 	if len(valid) < maxRequests {
 		valid = append(valid, now)
 		rl.memoryStore[key] = valid
@@ -117,4 +122,25 @@ func (rl *RateLimiter) allowMemory(key string, maxRequests int, window time.Dura
 		retryAfter = 1
 	}
 	return false, retryAfter
+}
+
+func (rl *RateLimiter) sweepLocked(cutoff time.Time) {
+	for k, timestamps := range rl.memoryStore {
+		valid := filterAfter(timestamps, cutoff)
+		if len(valid) == 0 {
+			delete(rl.memoryStore, k)
+		} else {
+			rl.memoryStore[k] = valid
+		}
+	}
+}
+
+func filterAfter(timestamps []time.Time, cutoff time.Time) []time.Time {
+	var valid []time.Time
+	for _, t := range timestamps {
+		if t.After(cutoff) {
+			valid = append(valid, t)
+		}
+	}
+	return valid
 }

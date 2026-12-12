@@ -4,43 +4,40 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
+	"log/slog"
 
+	"GoAuth/internal/auth/model"
+	"GoAuth/internal/auth/service"
 	"GoAuth/internal/config"
-	"GoAuth/internal/model"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
-func SeedAdminUser(db *sql.DB, cfg *config.Config) error {
-	ctx := context.Background()
-
-	var exists bool
-	query := `SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)`
-	err := db.QueryRowContext(ctx, query, cfg.SeedAdminEmail).Scan(&exists)
-	if err != nil {
-		return fmt.Errorf("failed to check if admin exists: %w", err)
+func SeedAdminUser(ctx context.Context, db *sql.DB, cfg *config.Config, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
 	}
 
+	var exists bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)`, cfg.SeedAdminEmail).Scan(&exists); err != nil {
+		return fmt.Errorf("failed to check if admin exists: %w", err)
+	}
 	if exists {
-		log.Printf("Seed: Admin user %s already exists. Skipping...", cfg.SeedAdminEmail)
+		log.Info("seed admin user already exists, skipping", slog.String("email", cfg.SeedAdminEmail))
 		return nil
 	}
 
-	passwordHash, err := bcrypt.GenerateFromPassword([]byte(cfg.SeedAdminPassword), cfg.BcryptCost)
+	passwordHash, err := service.HashPassword(cfg.SeedAdminPassword, cfg.BcryptCost)
 	if err != nil {
 		return fmt.Errorf("failed to hash admin password: %w", err)
 	}
 
-	insertQuery := `
+	const insertQuery = `
 		INSERT INTO users (email, password_hash, role, is_active, is_email_verified, email_verified_at)
 		VALUES ($1, $2, $3, $4, $5, NOW())
 	`
-	_, err = db.ExecContext(ctx, insertQuery, cfg.SeedAdminEmail, string(passwordHash), model.RoleAdmin, true, true)
-	if err != nil {
+	if _, err := db.ExecContext(ctx, insertQuery, cfg.SeedAdminEmail, passwordHash, model.RoleAdmin, true, true); err != nil {
 		return fmt.Errorf("failed to insert admin user: %w", err)
 	}
 
-	log.Printf("Seed: Successfully created admin user: %s", cfg.SeedAdminEmail)
+	log.Info("seed admin user created", slog.String("email", cfg.SeedAdminEmail))
 	return nil
 }

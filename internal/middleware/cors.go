@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -24,11 +25,15 @@ func DefaultCORSConfig(allowedOrigins []string) CORSConfig {
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"},
 		AllowedHeaders:   []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Request-ID"},
 		AllowCredentials: true,
-		MaxAgeSeconds:    43200, // 12 hours
+		MaxAgeSeconds:    43200,
 	}
 }
 
 func CORS(cfg CORSConfig) gin.HandlerFunc {
+	maxAge := strconv.Itoa(cfg.MaxAgeSeconds)
+	methods := strings.Join(cfg.AllowedMethods, ", ")
+	headers := strings.Join(cfg.AllowedHeaders, ", ")
+
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
 		allowOrigin := ""
@@ -46,14 +51,19 @@ func CORS(cfg CORSConfig) gin.HandlerFunc {
 
 		if allowOrigin != "" {
 			c.Header("Access-Control-Allow-Origin", allowOrigin)
-			if allowOrigin != "*" && cfg.AllowCredentials {
-				c.Header("Access-Control-Allow-Credentials", "true")
+			if allowOrigin != "*" {
+				c.Writer.Header().Add("Vary", "Origin")
+				if cfg.AllowCredentials {
+					c.Header("Access-Control-Allow-Credentials", "true")
+				}
 			}
 		}
 
-		c.Header("Access-Control-Allow-Methods", strings.Join(cfg.AllowedMethods, ", "))
-		c.Header("Access-Control-Allow-Headers", strings.Join(cfg.AllowedHeaders, ", "))
-		c.Header("Access-Control-Max-Age", "43200")
+		c.Header("Access-Control-Allow-Methods", methods)
+		c.Header("Access-Control-Allow-Headers", headers)
+		if cfg.MaxAgeSeconds > 0 {
+			c.Header("Access-Control-Max-Age", maxAge)
+		}
 
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)

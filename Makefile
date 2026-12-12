@@ -1,4 +1,4 @@
-.PHONY: all build run migrate-up migrate-down migrate-drop seed test test-race test-integration lint docker-up docker-down clean
+.PHONY: all build run swagger migrate-up migrate-down migrate-drop seed test test-race test-integration lint docker-up docker-down clean
 
 # Build binaries
 build:
@@ -10,6 +10,10 @@ build:
 # Run server locally
 run:
 	go run cmd/server/main.go
+
+# Generate OpenAPI 3.1 / Swagger specs
+swagger:
+	go generate ./internal/openapi/...
 
 # Migrations & Seeding
 migrate-up:
