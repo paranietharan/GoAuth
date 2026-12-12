@@ -19,18 +19,44 @@ func NewHandler(db *sql.DB, redisClient *redis.Client) *Handler {
 	return &Handler{db: db, redis: redisClient}
 }
 
+type HealthResponse struct {
+	Status string `json:"status" example:"ok"`
+	Time   string `json:"time" example:"2026-12-12T05:30:00Z"`
+}
+
+type ReadyResponse struct {
+	Status string            `json:"status" example:"ready"`
+	Checks map[string]string `json:"checks"`
+	Time   string            `json:"time" example:"2026-12-12T05:30:00Z"`
+}
+
+// Health godoc
+// @Summary      Liveness probe
+// @Description  Returns basic server liveness status and current UTC timestamp.
+// @Tags         Health
+// @Produce      json
+// @Success      200  {object}  HealthResponse
+// @Router       /health [get]
 func (h *Handler) Health(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{
-		"status": "ok",
-		"time":   time.Now().UTC().Format(time.RFC3339),
+	c.JSON(http.StatusOK, HealthResponse{
+		Status: "ok",
+		Time:   time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
+// Ready godoc
+// @Summary      Readiness probe
+// @Description  Verifies connectivity to PostgreSQL and Redis dependencies.
+// @Tags         Health
+// @Produce      json
+// @Success      200  {object}  ReadyResponse
+// @Failure      503  {object}  ReadyResponse
+// @Router       /ready [get]
 func (h *Handler) Ready(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
 
-	checks := gin.H{
+	checks := map[string]string{
 		"database": "up",
 		"redis":    "up",
 	}
@@ -63,9 +89,9 @@ func (h *Handler) Ready(c *gin.Context) {
 		state = "unhealthy"
 	}
 
-	c.JSON(status, gin.H{
-		"status": state,
-		"checks": checks,
-		"time":   time.Now().UTC().Format(time.RFC3339),
+	c.JSON(status, ReadyResponse{
+		Status: state,
+		Checks: checks,
+		Time:   time.Now().UTC().Format(time.RFC3339),
 	})
 }

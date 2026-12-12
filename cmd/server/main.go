@@ -21,12 +21,23 @@ import (
 	"GoAuth/internal/logger"
 	"GoAuth/internal/middleware"
 	"GoAuth/internal/notification/email"
+	"GoAuth/internal/openapi"
 	"GoAuth/internal/router"
 	"GoAuth/internal/worker"
 
 	_ "github.com/lib/pq"
 )
 
+// @title                       GoAuth API
+// @version                     1.0.0
+// @description                 Authentication and RBAC foundation for Go monolithic web APIs featuring rotating refresh-token sessions with reuse detection, role-based access control (USER, ADMIN), sliding-window rate limiting, and email verification.
+// @servers.url                 /
+// @servers.description         Current Server
+// @servers.url                 http://localhost:8080
+// @servers.description         Local Development Server
+// @securityDefinitions.bearerAuth  BearerAuth
+// @bearerFormat                JWT
+// @description                 Enter your JWT access token.
 func main() {
 	appLogger := logger.New(os.Getenv("ENV") == "production")
 	slog.SetDefault(appLogger)
@@ -117,6 +128,8 @@ func main() {
 		CORSConfig:    middleware.DefaultCORSConfig(cfg.CORSAllowedOrigins),
 		Logger:        appLogger,
 	})
+
+	openapi.RegisterRoutes(engine)
 
 	v1 := engine.Group("/api/v1")
 	auth.RegisterRoutes(v1, authH, authMw, rateLimiter)
